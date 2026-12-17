@@ -20,15 +20,10 @@ Using a reproducible Python ETL pipeline (`SEED = 42`), the project processes a 
 
 ```text
 Security-Incident-Dashboard/
-├── app.py                              # Main Streamlit + Plotly interactive SOC dashboard
-├── risk_engine.py                      # Vectorized O(N) filtering, KPIs, 5x5 matrix, anomaly & root-cause engine
-├── load_and_prepare_data.py            # Reproducible ETL & feature engineering pipeline (SEED = 42)
-├── cleaned_security_incidents.csv      # Cleaned analytical dataset (40,000 rows x 27 columns, 0 nulls)
-├── requirements.txt                    # Locked Python dependencies
-├── README.md                           # Project documentation and setup instructions
 ├── .gitignore                          # Git exclusion rules
-└── results/                            # Verified CSV exports for final evaluation
-    ├── high_risk_triage_top250.csv     # Top 250 active unresolved max-risk triage queue
-    ├── critical_sla_audit_2074.csv     # Critical-only slice (all 3 alert rules triggered)
-    ├── active_critical_backlog_990.csv # Unresolved Critical incidents (Open + Investigating)
-    └── test_t04_verified_30.csv        # Multi-filter verification slice (T-04: 30 exact records)
+├── README.md                           # Project documentation and setup instructions
+├── app.py                              # Main Streamlit + Plotly interactive SOC dashboard
+├── cleaned_security_incidents.csv      # Cleaned analytical dataset (40,000 rows x 27 columns, 0 nulls)
+├── load_and_prepare_data.py            # Reproducible ETL & feature engineering pipeline (SEED = 42)
+├── requirements.txt                    # Locked Python dependencies
+└── risk_engine.py                      # Vectorized O(N) filtering, KPIs, 5x5 matrix, anomaly & root-cause engine
