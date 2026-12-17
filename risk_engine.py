@@ -1,6 +1,6 @@
 """
-Core Analytics, Vectorized Filtering, Risk Matrix, Anomaly Detection, and Alert Engine
-for Security Incident Dashboard (SID).
+Core Analytics, Vectorized Filtering, Risk Matrix, Anomaly Detection, Root-Cause
+Diagnostics, and Alert Engine for Security Incident Dashboard (SID).
 """
 
 from datetime import date, datetime
@@ -12,6 +12,8 @@ DateRangeType = Union[date, datetime, Sequence[Union[date, datetime]]]
 
 SEVERITY_ORDER = ["Low", "Medium", "High", "Critical"]
 STATUS_ORDER = ["Closed", "Investigating", "Contained", "Open"]
+TRIAGE_STATUS_PRIORITY = {"Open": 0, "Investigating": 1, "Contained": 2, "Closed": 3}
+ACTION_ORDER = ["Blocked", "Logged", "Ignored"]
 DAY_ORDER = [
     "Monday",
     "Tuesday",
@@ -21,6 +23,9 @@ DAY_ORDER = [
     "Saturday",
     "Sunday",
 ]
+
+# Known incomplete trailing calendar month in the source benchmark (ends 2023-10-11)
+PARTIAL_MONTH_TS = pd.Timestamp("2023-10-01")
 
 # Alert Threshold Constants
 BACKLOG_THRESHOLD = 5
@@ -196,7 +201,7 @@ def aggregate_monthly_volume(
     )
 
     if exclude_oct_2023:
-        monthly = monthly[monthly["Month_Start"] != pd.Timestamp("2023-10-01")].reset_index(drop=True)
+        monthly = monthly[monthly["Month_Start"] != PARTIAL_MONTH_TS].reset_index(drop=True)
 
     return monthly
 
@@ -204,31 +209,45 @@ def aggregate_monthly_volume(
 def detect_monthly_anomalies(
     monthly_df: pd.DataFrame,
     z_thresh: float = 1.5,
+    exclude_partial_from_baseline: bool = True,
 ) -> pd.DataFrame:
     """
-    Flag unusual positive monthly incident spikes using population Z-score.
-    Adds 'z_score' (float) and 'is_anomaly' (bool) columns without mutating caller input.
+    Flag unusual positive monthly incident spikes using sample Z-score (ddof=1).
+    Excludes partial Oct 2023 from baseline mean/std so its 11-day truncation
+    does not inflate standard deviation and suppress genuine monthly spikes.
     """
     result = monthly_df.copy()
     if result.empty:
+        result["is_partial"] = pd.Series(dtype=bool)
+        result["baseline_mean"] = pd.Series(dtype=float)
         result["z_score"] = pd.Series(dtype=float)
         result["is_anomaly"] = pd.Series(dtype=bool)
         return result
 
-    if len(result) < 2:
+    result["is_partial"] = result["Month_Start"] == PARTIAL_MONTH_TS
+
+    if exclude_partial_from_baseline:
+        baseline_rows = result[~result["is_partial"]]
+    else:
+        baseline_rows = result
+
+    if len(baseline_rows) < 2:
+        mean_count = float(result["Incident_Count"].mean())
+        result["baseline_mean"] = mean_count
         result["z_score"] = 0.0
         result["is_anomaly"] = False
         return result
 
-    mean_count = float(result["Incident_Count"].mean())
-    std_count = float(result["Incident_Count"].std(ddof=0))
+    mean_count = float(baseline_rows["Incident_Count"].mean())
+    std_count = float(baseline_rows["Incident_Count"].std(ddof=1))
+    result["baseline_mean"] = mean_count
 
     if std_count == 0.0 or np.isnan(std_count):
         result["z_score"] = 0.0
         result["is_anomaly"] = False
     else:
         result["z_score"] = (result["Incident_Count"] - mean_count) / std_count
-        result["is_anomaly"] = result["z_score"] >= z_thresh
+        result["is_anomaly"] = (~result["is_partial"]) & (result["z_score"] >= z_thresh)
 
     return result
 
@@ -241,6 +260,7 @@ def build_department_summary(sub_df: pd.DataFrame) -> pd.DataFrame:
         "Critical_Incidents",
         "Open_Critical",
         "Avg_Risk_Score",
+        "Avg_MTTD_Hrs",
         "Avg_MTTR_Hrs",
         "Critical_MTTR_Hrs",
     ]
@@ -263,6 +283,7 @@ def build_department_summary(sub_df: pd.DataFrame) -> pd.DataFrame:
             Critical_Incidents=("_is_crit", "sum"),
             Open_Critical=("_is_open_crit", "sum"),
             Avg_Risk_Score=("Risk_Score", "mean"),
+            Avg_MTTD_Hrs=("Time_to_Detect_Hrs", "mean"),
             Avg_MTTR_Hrs=("Time_to_Resolve_Hrs", "mean"),
             Critical_MTTR_Hrs=("_crit_mttr", "mean"),
         )
@@ -270,3 +291,158 @@ def build_department_summary(sub_df: pd.DataFrame) -> pd.DataFrame:
         .reset_index(drop=True)
     )
     return summary
+
+
+def build_action_backlog_summary(sub_df: pd.DataFrame) -> dict[str, Any]:
+    """
+    Analyze how initial Action Taken (Blocked, Logged, Ignored) drives lifecycle Status.
+    Focuses on Critical incidents when available; falls back to all active records otherwise.
+    """
+    if sub_df.empty:
+        empty_ct = pd.DataFrame(0, index=ACTION_ORDER, columns=STATUS_ORDER, dtype=int)
+        return {
+            "scope_label": "No Records",
+            "crosstab": empty_ct,
+            "total_in_scope": 0,
+            "open_total": 0,
+            "ignored_open": 0,
+            "ignored_open_share_pct": 0.0,
+        }
+
+    crit_df = sub_df[sub_df["Severity"] == "Critical"]
+    if not crit_df.empty:
+        target_df = crit_df
+        scope_label = "Critical Incidents"
+    else:
+        target_df = sub_df
+        scope_label = "Active Filtered Scope"
+
+    ct = pd.crosstab(target_df["Action Taken"], target_df["Status"]).reindex(
+        index=ACTION_ORDER,
+        columns=STATUS_ORDER,
+        fill_value=0,
+    ).astype(int)
+
+    open_total = int(ct["Open"].sum())
+    ignored_open = int(ct.loc["Ignored", "Open"]) if "Ignored" in ct.index else 0
+    ignored_share = (ignored_open / open_total * 100.0) if open_total > 0 else 0.0
+
+    return {
+        "scope_label": scope_label,
+        "crosstab": ct,
+        "total_in_scope": int(len(target_df)),
+        "open_total": open_total,
+        "ignored_open": ignored_open,
+        "ignored_open_share_pct": round(ignored_share, 1),
+    }
+
+
+def build_alerting_roi(sub_df: pd.DataFrame) -> dict[str, Any]:
+    """Compare MTTD between automatically alerted incidents and unflagged incidents."""
+    if sub_df.empty:
+        return {
+            "alerted_count": 0,
+            "unflagged_count": 0,
+            "alerted_mttd": None,
+            "unflagged_mttd": None,
+            "reduction_pct": None,
+        }
+
+    has_signal = (
+        (sub_df["Alerts/Warnings"] == "Alert Triggered")
+        | (sub_df["IDS/IPS Alerts"] == "Alert Data")
+    )
+    alerted = sub_df.loc[has_signal]
+    unflagged = sub_df.loc[~has_signal]
+
+    alerted_mttd = round(float(alerted["Time_to_Detect_Hrs"].mean()), 2) if not alerted.empty else None
+    unflagged_mttd = round(float(unflagged["Time_to_Detect_Hrs"].mean()), 2) if not unflagged.empty else None
+
+    reduction_pct = None
+    if alerted_mttd is not None and unflagged_mttd is not None and unflagged_mttd > 0:
+        reduction_pct = round((unflagged_mttd - alerted_mttd) / unflagged_mttd * 100.0, 1)
+
+    return {
+        "alerted_count": int(len(alerted)),
+        "unflagged_count": int(len(unflagged)),
+        "alerted_mttd": alerted_mttd,
+        "unflagged_mttd": unflagged_mttd,
+        "reduction_pct": reduction_pct,
+    }
+
+
+def build_severity_sla_summary(sub_df: pd.DataFrame) -> pd.DataFrame:
+    """Compute per-severity incident count, Mean MTTD, Mean MTTR, Avg Risk, and SLA breach flag."""
+    cols = ["Severity", "Count", "Mean_MTTD", "Mean_MTTR", "Avg_Risk", "SLA_Breached"]
+    if sub_df.empty:
+        return pd.DataFrame(columns=cols)
+
+    grouped = (
+        sub_df.groupby("Severity", as_index=False)
+        .agg(
+            Count=("Incident_ID", "count"),
+            Mean_MTTD=("Time_to_Detect_Hrs", "mean"),
+            Mean_MTTR=("Time_to_Resolve_Hrs", "mean"),
+            Avg_Risk=("Risk_Score", "mean"),
+        )
+    )
+    grouped["Severity"] = pd.Categorical(grouped["Severity"], categories=SEVERITY_ORDER, ordered=True)
+    grouped = grouped.sort_values("Severity").reset_index(drop=True)
+    grouped["Severity"] = grouped["Severity"].astype(str)
+    grouped["SLA_Breached"] = grouped["Mean_MTTR"] > SLA_MTTR_THRESHOLD
+    return grouped
+
+
+def build_triage_queue(
+    sub_df: pd.DataFrame,
+    active_only: bool = True,
+    search_query: str = "",
+    limit: int = 250,
+) -> pd.DataFrame:
+    """
+    Build an actionable SOC triage queue prioritizing unresolved tickets first
+    (Open -> Investigating -> Contained -> Closed), then highest Risk_Score and MTTR.
+    """
+    triage_cols = [
+        "Incident_ID",
+        "Timestamp",
+        "Department",
+        "Attack Type",
+        "Severity",
+        "Action Taken",
+        "Status",
+        "Source IP Address",
+        "Destination IP Address",
+        "Time_to_Resolve_Hrs",
+        "Risk_Score",
+        "Risk_Category",
+    ]
+    if sub_df.empty:
+        return pd.DataFrame(columns=triage_cols)
+
+    work = sub_df.copy()
+    if active_only:
+        work = work[work["Status"] != "Closed"]
+
+    query = search_query.strip()
+    if query and not work.empty:
+        q_mask = (
+            work["Incident_ID"].astype(str).str.contains(query, case=False, na=False)
+            | work["Source IP Address"].astype(str).str.contains(query, case=False, na=False)
+            | work["Destination IP Address"].astype(str).str.contains(query, case=False, na=False)
+            | work["Department"].astype(str).str.contains(query, case=False, na=False)
+        )
+        work = work.loc[q_mask]
+
+    if work.empty:
+        return pd.DataFrame(columns=triage_cols)
+
+    work = work.assign(_status_rank=work["Status"].map(TRIAGE_STATUS_PRIORITY).fillna(9))
+    work = work.sort_values(
+        ["_status_rank", "Risk_Score", "Time_to_Resolve_Hrs"],
+        ascending=[True, False, False],
+    ).head(limit)
+
+    out = work[triage_cols].copy()
+    out["Timestamp"] = out["Timestamp"].dt.strftime("%Y-%m-%d %H:%M:%S")
+    return out
