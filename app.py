@@ -13,12 +13,19 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from risk_engine import (
+    ACTION_ORDER,
     DAY_ORDER,
+    PARTIAL_MONTH_TS,
     SEVERITY_ORDER,
+    SLA_MTTR_THRESHOLD,
     STATUS_ORDER,
     aggregate_monthly_volume,
+    build_action_backlog_summary,
+    build_alerting_roi,
     build_department_summary,
     build_risk_matrix,
+    build_severity_sla_summary,
+    build_triage_queue,
     compute_kpis,
     detect_monthly_anomalies,
     evaluate_alerts,
@@ -58,14 +65,21 @@ SEVERITY_COLORS = {
     "Critical": "#A62626",
 }
 
+STATUS_ACTION_COLORS = {
+    "Closed": "#CBD2D9",
+    "Contained": "#8D9AA8",
+    "Investigating": "#52606D",
+    "Open": "#A62626",
+}
+
 PLOTLY_CONFIG = {"displayModeBar": False, "responsive": True}
 
 
 # ---------------------------------------------------------------------------
-# Custom CSS Injection
+# Custom CSS Injection (Strictly Restrained Operational Aesthetic)
 # ---------------------------------------------------------------------------
 def inject_custom_css() -> None:
-    """Apply restrained enterprise typography, flat surfaces, and hairline borders."""
+    """Apply restrained enterprise typography, flat surfaces, tight sidebar header, and hairline borders."""
     st.markdown(
         f"""
         <style>
@@ -89,16 +103,56 @@ def inject_custom_css() -> None:
             section[data-testid="stSidebar"] {{
                 background-color: {COLOR_SIDEBAR};
                 border-right: 1px solid {COLOR_BORDER};
+                min-width: 300px;
+                max-width: 320px;
             }}
 
-            section[data-testid="stSidebar"] > div {{
-                padding-top: 1.25rem;
+            /* Eliminate Streamlit's default empty vertical gap at the top of the sidebar */
+            section[data-testid="stSidebar"] > div:first-child {{
+                padding-top: 0 !important;
+            }}
+
+            [data-testid="stSidebarHeader"] {{
+                height: auto !important;
+                min-height: 0 !important;
+                padding: 0.45rem 0.75rem 0.1rem 0.75rem !important;
+                margin-bottom: 0 !important;
+            }}
+
+            [data-testid="stSidebarUserContent"] {{
+                padding-top: 0.15rem !important;
             }}
 
             .block-container {{
-                padding-top: 1.35rem;
+                padding-top: 1.3rem;
                 padding-bottom: 2.25rem;
                 max-width: 1480px;
+            }}
+
+            /* Sidebar Top Identity Header (aligns visually with main dashboard masthead) */
+            .sidebar-brand {{
+                padding: 0.05rem 0 0.75rem 0;
+                margin-bottom: 0.85rem;
+                border-bottom: 1px solid {COLOR_BORDER};
+            }}
+
+            .sidebar-brand-kicker {{
+                font-family: 'IBM Plex Mono', monospace;
+                font-size: 10px;
+                font-weight: 600;
+                letter-spacing: 0.06em;
+                text-transform: uppercase;
+                color: {COLOR_INK_MUTED};
+                margin-bottom: 0.2rem;
+            }}
+
+            .sidebar-brand-title {{
+                font-family: 'IBM Plex Sans', sans-serif;
+                font-size: 16px;
+                font-weight: 600;
+                letter-spacing: -0.01em;
+                color: {COLOR_INK_TEXT};
+                line-height: 1.2;
             }}
 
             /* Header Masthead */
@@ -108,8 +162,8 @@ def inject_custom_css() -> None:
                 align-items: flex-end;
                 flex-wrap: wrap;
                 gap: 0.75rem;
-                padding-bottom: 0.9rem;
-                margin-bottom: 1.0rem;
+                padding-bottom: 0.85rem;
+                margin-bottom: 0.95rem;
                 border-bottom: 1px solid {COLOR_BORDER};
             }}
 
@@ -149,8 +203,8 @@ def inject_custom_css() -> None:
                 letter-spacing: 0.06em;
                 text-transform: uppercase;
                 color: {COLOR_INK_MUTED};
-                margin: 0 0 0.6rem 0;
-                padding-bottom: 0.35rem;
+                margin: 0.15rem 0 0.55rem 0;
+                padding-bottom: 0.3rem;
                 border-bottom: 1px solid {COLOR_BORDER};
             }}
 
@@ -158,8 +212,8 @@ def inject_custom_css() -> None:
                 background-color: {COLOR_SURFACE};
                 border: 1px solid {COLOR_BORDER};
                 border-radius: 4px;
-                padding: 0.75rem 0.85rem;
-                margin: 0.75rem 0;
+                padding: 0.7rem 0.85rem;
+                margin: 0.7rem 0;
             }}
 
             .sidebar-summary-label {{
@@ -168,7 +222,7 @@ def inject_custom_css() -> None:
                 letter-spacing: 0.06em;
                 text-transform: uppercase;
                 color: {COLOR_INK_MUTED};
-                margin-bottom: 0.25rem;
+                margin-bottom: 0.2rem;
             }}
 
             .sidebar-summary-value {{
@@ -192,7 +246,7 @@ def inject_custom_css() -> None:
                 display: flex;
                 flex-direction: column;
                 gap: 0.5rem;
-                margin-bottom: 1.0rem;
+                margin-bottom: 0.95rem;
             }}
 
             .alert-banner {{
@@ -251,7 +305,7 @@ def inject_custom_css() -> None:
                 display: grid;
                 grid-template-columns: repeat(5, minmax(0, 1fr));
                 gap: 0.75rem;
-                margin-bottom: 1.15rem;
+                margin-bottom: 1.1rem;
             }}
 
             @media (max-width: 1100px) {{
@@ -274,7 +328,7 @@ def inject_custom_css() -> None:
                 letter-spacing: 0.06em;
                 text-transform: uppercase;
                 color: {COLOR_INK_MUTED};
-                margin-bottom: 0.4rem;
+                margin-bottom: 0.35rem;
                 display: flex;
                 align-items: center;
                 gap: 0.4rem;
@@ -289,20 +343,15 @@ def inject_custom_css() -> None:
                 line-height: 1.15;
             }}
 
-            .kpi-value-alert {{
-                color: #A62626;
-            }}
-
-            .kpi-value-warn {{
-                color: #8A5A00;
-            }}
+            .kpi-value-alert {{ color: #A62626; }}
+            .kpi-value-warn {{ color: #8A5A00; }}
 
             .kpi-sub {{
                 font-family: 'IBM Plex Mono', monospace;
                 font-variant-numeric: tabular-nums;
                 font-size: 11px;
                 color: {COLOR_INK_MUTED};
-                margin-top: 0.35rem;
+                margin-top: 0.3rem;
             }}
 
             /* Section Headers */
@@ -312,19 +361,54 @@ def inject_custom_css() -> None:
                 letter-spacing: 0.06em;
                 text-transform: uppercase;
                 color: {COLOR_INK_MUTED};
-                margin: 1.15rem 0 0.6rem 0;
+                margin: 1.1rem 0 0.55rem 0;
                 padding-bottom: 0.3rem;
                 border-bottom: 1px solid {COLOR_BORDER};
             }}
 
-            /* Flat Chart and Panel Frames */
-            .chart-frame {{
+            /* Decision Briefing Panels */
+            .insight-panel {{
                 background-color: {COLOR_SURFACE};
                 border: 1px solid {COLOR_BORDER};
                 border-radius: 4px;
-                padding: 0.5rem 0.65rem 0.25rem 0.65rem;
-                margin-bottom: 0.85rem;
+                padding: 0.9rem 1.05rem;
+                margin-bottom: 0.75rem;
                 box-shadow: none;
+            }}
+
+            .insight-kicker {{
+                font-family: 'IBM Plex Mono', monospace;
+                font-size: 11px;
+                font-weight: 600;
+                letter-spacing: 0.05em;
+                text-transform: uppercase;
+                color: {COLOR_INK_PRIMARY};
+                margin-bottom: 0.35rem;
+            }}
+
+            .insight-metric-row {{
+                display: flex;
+                justify-content: space-between;
+                align-items: baseline;
+                padding: 0.42rem 0;
+                border-bottom: 1px solid {COLOR_GRID};
+                font-size: 13px;
+            }}
+
+            .insight-metric-row:last-child {{
+                border-bottom: none;
+                padding-bottom: 0;
+            }}
+
+            .insight-metric-label {{
+                color: {COLOR_INK_MUTED};
+            }}
+
+            .insight-metric-val {{
+                font-family: 'IBM Plex Mono', monospace;
+                font-variant-numeric: tabular-nums;
+                font-weight: 600;
+                color: {COLOR_INK_TEXT};
             }}
 
             .empty-state-panel {{
@@ -426,7 +510,7 @@ def inject_custom_css() -> None:
                 background-color: {COLOR_SURFACE};
                 color: {COLOR_INK_TEXT};
                 font-family: 'IBM Plex Sans', sans-serif;
-                font-size: 13px;
+                font-size: 12.5px;
                 font-weight: 500;
                 box-shadow: none;
                 transition: none;
@@ -447,7 +531,6 @@ def inject_custom_css() -> None:
                 box-shadow: none !important;
             }}
 
-            /* Tabs Restraint */
             button[data-baseweb="tab"] {{
                 font-family: 'IBM Plex Sans', sans-serif;
                 font-size: 13px;
@@ -527,9 +610,9 @@ def render_skeleton_loader(placeholder: st.delta_generator.DeltaGenerator) -> No
 # ---------------------------------------------------------------------------
 # Shared Plotly Layout Helper
 # ---------------------------------------------------------------------------
-def build_chart_layout(title: str, height: int = 340, margin_override: dict | None = None) -> dict:
+def build_chart_layout(title: str, height: int = 345, margin_override: dict | None = None) -> dict:
     """Return consistent operational Plotly layout tokens."""
-    margin = dict(l=48, r=20, t=46, b=44)
+    margin = dict(l=48, r=20, t=48, b=44)
     if margin_override:
         margin.update(margin_override)
 
@@ -539,7 +622,8 @@ def build_chart_layout(title: str, height: int = 340, margin_override: dict | No
             font=dict(family="IBM Plex Sans, sans-serif", size=14, color=COLOR_INK_TEXT),
             x=0.0,
             xanchor="left",
-            pad=dict(b=8),
+            y=0.96,
+            yanchor="top",
         ),
         font=dict(family="IBM Plex Sans, sans-serif", size=12, color=COLOR_INK_MUTED),
         paper_bgcolor=COLOR_SURFACE,
@@ -555,7 +639,7 @@ def build_chart_layout(title: str, height: int = 340, margin_override: dict | No
 
 
 # ---------------------------------------------------------------------------
-# 7 Synchronized Plotly Chart Builders
+# Synchronized Plotly Chart Builders
 # ---------------------------------------------------------------------------
 def chart_incidents_by_category(sub_df: pd.DataFrame) -> go.Figure:
     """Chart 1: Vertical bar chart of incident volume by Attack Type."""
@@ -568,9 +652,10 @@ def chart_incidents_by_category(sub_df: pd.DataFrame) -> go.Figure:
             x=counts["Attack Type"],
             y=counts["Count"],
             marker_color=COLOR_INK_PRIMARY,
-            width=0.52,
+            width=0.50,
             text=[f"{v:,}" for v in counts["Count"]],
             textposition="outside",
+            cliponaxis=False,
             textfont=dict(family="IBM Plex Mono, monospace", size=11, color=COLOR_INK_TEXT),
             hovertemplate="<b>%{x}</b><br>Incidents: %{y:,}<extra></extra>",
         )
@@ -581,7 +666,7 @@ def chart_incidents_by_category(sub_df: pd.DataFrame) -> go.Figure:
         showgrid=True,
         gridcolor=COLOR_GRID,
         zerolinecolor=COLOR_GRID,
-        range=[0, max_val * 1.18],
+        range=[0, max_val * 1.20],
         tickformat=",",
     )
     return fig
@@ -607,11 +692,11 @@ def chart_severity_distribution(sub_df: pd.DataFrame) -> go.Figure:
         )
     )
     fig.update_layout(
-        **build_chart_layout("Severity Distribution", margin_override=dict(l=20, r=20, t=46, b=36)),
+        **build_chart_layout("Severity Distribution", margin_override=dict(l=20, r=20, t=48, b=46)),
         legend=dict(
             orientation="h",
-            yanchor="bottom",
-            y=-0.12,
+            yanchor="top",
+            y=-0.06,
             xanchor="center",
             x=0.5,
             font=dict(size=11, color=COLOR_INK_TEXT),
@@ -630,16 +715,20 @@ def chart_severity_distribution(sub_df: pd.DataFrame) -> go.Figure:
 
 
 def chart_monthly_trend(sub_df: pd.DataFrame, exclude_oct_2023: bool) -> go.Figure:
-    """Chart 3: Monthly Incident Trend with mean reference line, Oct 2023 note, and Z-score spikes."""
+    """
+    Chart 3: Monthly Incident Trend with complete-month baseline reference line,
+    Oct 2023 partial-month annotation, and accurate Z-score anomaly markers.
+    """
     monthly = aggregate_monthly_volume(sub_df, exclude_oct_2023=exclude_oct_2023)
-    monthly = detect_monthly_anomalies(monthly, z_thresh=1.5)
+    monthly = detect_monthly_anomalies(monthly, z_thresh=1.5, exclude_partial_from_baseline=True)
 
     fig = go.Figure()
     if monthly.empty:
         fig.update_layout(**build_chart_layout("Monthly Incident Trend Over Time"))
         return fig
 
-    mean_val = float(monthly["Incident_Count"].mean())
+    baseline_mean = float(monthly["baseline_mean"].iloc[0])
+    max_val = int(monthly["Incident_Count"].max())
 
     fig.add_trace(
         go.Scatter(
@@ -663,12 +752,13 @@ def chart_monthly_trend(sub_df: pd.DataFrame, exclude_oct_2023: bool) -> go.Figu
                 name="Anomaly Spike (Z >= 1.5)",
                 marker=dict(
                     size=9,
+                    symbol="diamond",
                     color=SEVERITY_COLORS["Critical"],
-                    line=dict(color=COLOR_SURFACE, width=1.5),
+                    line=dict(color=COLOR_SURFACE, width=1.4),
                 ),
                 customdata=anomalies["z_score"],
                 hovertemplate=(
-                    "<b>%{x|%b %Y} (Spike)</b><br>"
+                    "<b>%{x|%b %Y} (Anomaly Spike)</b><br>"
                     "Incidents: %{y:,}<br>"
                     "Z-Score: +%{customdata:.2f}<extra></extra>"
                 ),
@@ -676,21 +766,33 @@ def chart_monthly_trend(sub_df: pd.DataFrame, exclude_oct_2023: bool) -> go.Figu
         )
 
     fig.add_hline(
-        y=mean_val,
+        y=baseline_mean,
         line_dash="dot",
-        line_color="#7B8794",
+        line_color="#616E7C",
         line_width=1.4,
-        annotation_text=f"Mean: {mean_val:.1f}/mo",
-        annotation_position="top left",
-        annotation_font=dict(family="IBM Plex Mono, monospace", size=10, color=COLOR_INK_MUTED),
     )
 
-    # Annotate October 2023 when present in the active series
-    oct_row = monthly[monthly["Month_Start"] == pd.Timestamp("2023-10-01")]
+    fig.add_annotation(
+        xref="paper",
+        yref="paper",
+        x=0.01,
+        y=0.98,
+        text=f"Complete-Month Mean: {baseline_mean:.1f}/mo",
+        showarrow=False,
+        xanchor="left",
+        yanchor="top",
+        font=dict(family="IBM Plex Mono, monospace", size=10.5, color=COLOR_INK_MUTED),
+        bgcolor=COLOR_SURFACE,
+        bordercolor=COLOR_BORDER,
+        borderwidth=1,
+        borderpad=3,
+    )
+
+    oct_row = monthly[monthly["Month_Start"] == PARTIAL_MONTH_TS]
     if not exclude_oct_2023 and not oct_row.empty:
         oct_count = int(oct_row["Incident_Count"].iloc[0])
         fig.add_annotation(
-            x=pd.Timestamp("2023-10-01"),
+            x=PARTIAL_MONTH_TS,
             y=oct_count,
             text=f"Oct 2023 partial (11 days: {oct_count:,})",
             showarrow=True,
@@ -698,8 +800,8 @@ def chart_monthly_trend(sub_df: pd.DataFrame, exclude_oct_2023: bool) -> go.Figu
             arrowsize=0.8,
             arrowwidth=1,
             arrowcolor=COLOR_INK_MUTED,
-            ax=-85,
-            ay=-32,
+            ax=-92,
+            ay=-30,
             font=dict(family="IBM Plex Mono, monospace", size=10, color=COLOR_INK_MUTED),
             bgcolor=COLOR_SURFACE,
             bordercolor=COLOR_BORDER,
@@ -708,18 +810,28 @@ def chart_monthly_trend(sub_df: pd.DataFrame, exclude_oct_2023: bool) -> go.Figu
         )
 
     fig.update_layout(
-        **build_chart_layout("Monthly Incident Trend Over Time", margin_override=dict(l=48, r=24, t=46, b=44)),
+        **build_chart_layout(
+            "Monthly Incident Trend Over Time",
+            height=355,
+            margin_override=dict(l=52, r=24, t=54, b=58),
+        ),
         legend=dict(
             orientation="h",
-            yanchor="bottom",
-            y=1.01,
-            xanchor="right",
-            x=1.0,
-            font=dict(size=11, color=COLOR_INK_MUTED),
+            yanchor="top",
+            y=-0.16,
+            xanchor="center",
+            x=0.5,
+            font=dict(size=11, color=COLOR_INK_TEXT),
         ),
     )
     fig.update_xaxes(showgrid=False, linecolor=COLOR_GRID)
-    fig.update_yaxes(showgrid=True, gridcolor=COLOR_GRID, zerolinecolor=COLOR_GRID, rangemode="tozero")
+    fig.update_yaxes(
+        showgrid=True,
+        gridcolor=COLOR_GRID,
+        zerolinecolor=COLOR_GRID,
+        range=[0, max(10, max_val * 1.22)],
+        tickformat=",",
+    )
     return fig
 
 
@@ -754,7 +866,8 @@ def chart_temporal_heatmap(sub_df: pd.DataFrame) -> go.Figure:
     fig.update_layout(
         **build_chart_layout(
             "Temporal Activity Heatmap (Day x Hour)",
-            margin_override=dict(l=88, r=24, t=46, b=44),
+            height=355,
+            margin_override=dict(l=88, r=24, t=54, b=54),
         )
     )
     fig.update_xaxes(
@@ -770,54 +883,101 @@ def chart_temporal_heatmap(sub_df: pd.DataFrame) -> go.Figure:
     return fig
 
 
-def chart_top_departments(sub_df: pd.DataFrame) -> go.Figure:
-    """Chart 5: Horizontal bar chart of affected departments ranked by total volume with Open Critical counts."""
-    summary = build_department_summary(sub_df).sort_values("Total_Incidents", ascending=True)
-    max_val = int(summary["Total_Incidents"].max()) if not summary.empty else 1
+def chart_top_departments(sub_df: pd.DataFrame, rank_metric: str = "Open Critical Backlog") -> go.Figure:
+    """
+    Chart 5: Horizontal bar chart ranking affected departments by decision metric
+    (Open Critical Backlog, Avg Risk Score, or Total Volume) with unclipped labels.
+    """
+    summary = build_department_summary(sub_df)
+
+    if rank_metric == "Open Critical Backlog":
+        summary = summary.sort_values(["Open_Critical", "Avg_Risk_Score"], ascending=[True, True])
+        x_vals = summary["Open_Critical"]
+        max_val = float(x_vals.max()) if not x_vals.empty else 1.0
+        bar_labels = [
+            f"{int(oc):,} open  ({int(cr):,} crit)"
+            for oc, cr in zip(summary["Open_Critical"], summary["Critical_Incidents"])
+        ]
+        bar_color = [
+            SEVERITY_COLORS["Critical"] if oc >= 90 else COLOR_INK_PRIMARY
+            for oc in summary["Open_Critical"]
+        ]
+        x_range = [0, max(5.0, max_val * 1.48)]
+        tick_fmt = ","
+        title_txt = "Affected Departments Ranked by Open Critical Backlog"
+    elif rank_metric == "Avg Risk Score":
+        summary = summary.sort_values("Avg_Risk_Score", ascending=True)
+        x_vals = summary["Avg_Risk_Score"]
+        max_val = float(x_vals.max()) if not x_vals.empty else 1.0
+        bar_labels = [
+            f"{rs:.2f} / 25  (Open Crit: {int(oc)})"
+            for rs, oc in zip(summary["Avg_Risk_Score"], summary["Open_Critical"])
+        ]
+        bar_color = COLOR_INK_PRIMARY
+        x_range = [0, max(5.0, max_val * 1.48)]
+        tick_fmt = ".1f"
+        title_txt = "Affected Departments Ranked by Average Risk Score"
+    else:
+        summary = summary.sort_values("Total_Incidents", ascending=True)
+        x_vals = summary["Total_Incidents"]
+        max_val = float(x_vals.max()) if not x_vals.empty else 1.0
+        bar_labels = [
+            f"{int(tot):,}  (Open Crit: {int(oc)})"
+            for tot, oc in zip(summary["Total_Incidents"], summary["Open_Critical"])
+        ]
+        bar_color = COLOR_INK_PRIMARY
+        x_range = [0, max(10.0, max_val * 1.50)]
+        tick_fmt = ","
+        title_txt = "Affected Departments Ranked by Total Volume"
 
     fig = go.Figure(
         go.Bar(
-            x=summary["Total_Incidents"],
+            x=x_vals,
             y=summary["Department"],
             orientation="h",
-            marker_color=COLOR_INK_PRIMARY,
-            text=[
-                f"{int(tot):,}  (Open Crit: {int(oc)})"
-                for tot, oc in zip(summary["Total_Incidents"], summary["Open_Critical"])
-            ],
+            marker_color=bar_color,
+            text=bar_labels,
             textposition="outside",
+            cliponaxis=False,
             textfont=dict(family="IBM Plex Mono, monospace", size=10.5, color=COLOR_INK_TEXT),
             customdata=np.stack(
-                [summary["Open_Critical"], summary["Avg_Risk_Score"]],
+                [
+                    summary["Total_Incidents"],
+                    summary["Critical_Incidents"],
+                    summary["Open_Critical"],
+                    summary["Avg_Risk_Score"],
+                ],
                 axis=-1,
             ),
             hovertemplate=(
                 "<b>%{y}</b><br>"
-                "Total Incidents: %{x:,}<br>"
-                "Open Critical: %{customdata[0]:,}<br>"
-                "Avg Risk Score: %{customdata[1]:.2f} / 25<extra></extra>"
+                "Total Incidents: %{customdata[0]:,.0f}<br>"
+                "Critical Total: %{customdata[1]:,.0f}<br>"
+                "Open Critical: %{customdata[2]:,.0f}<br>"
+                "Avg Risk Score: %{customdata[3]:.2f} / 25<extra></extra>"
             ),
         )
     )
     fig.update_layout(
         **build_chart_layout(
-            "Top Affected Departments",
-            margin_override=dict(l=146, r=125, t=46, b=40),
+            title_txt,
+            height=330,
+            margin_override=dict(l=148, r=145, t=44, b=40),
         )
     )
     fig.update_xaxes(
         showgrid=True,
         gridcolor=COLOR_GRID,
         zerolinecolor=COLOR_GRID,
-        range=[0, max_val * 1.38],
-        tickformat=",",
+        range=x_range,
+        tickformat=tick_fmt,
     )
     fig.update_yaxes(showgrid=False, tickfont=dict(size=11.5, color=COLOR_INK_TEXT))
     return fig
 
 
 def chart_status_by_severity(sub_df: pd.DataFrame) -> go.Figure:
-    """Chart 6: Stacked bar chart of Incident Status segmented by Severity."""
+    """Chart 6: Stacked bar chart of Incident Status segmented by Severity with clean bottom legend."""
     crosstab = pd.crosstab(sub_df["Status"], sub_df["Severity"]).reindex(
         index=STATUS_ORDER,
         columns=SEVERITY_ORDER,
@@ -837,14 +997,18 @@ def chart_status_by_severity(sub_df: pd.DataFrame) -> go.Figure:
         )
 
     fig.update_layout(
-        **build_chart_layout("Incident Status by Severity", margin_override=dict(l=52, r=20, t=46, b=48)),
+        **build_chart_layout(
+            "Incident Status by Severity",
+            height=382,
+            margin_override=dict(l=54, r=20, t=52, b=66),
+        ),
         barmode="stack",
         legend=dict(
             orientation="h",
-            yanchor="bottom",
-            y=1.01,
-            xanchor="right",
-            x=1.0,
+            yanchor="top",
+            y=-0.16,
+            xanchor="center",
+            x=0.5,
             font=dict(size=11, color=COLOR_INK_TEXT),
         ),
     )
@@ -853,12 +1017,141 @@ def chart_status_by_severity(sub_df: pd.DataFrame) -> go.Figure:
     return fig
 
 
+def chart_action_backlog_root_cause(action_summary: dict) -> go.Figure:
+    """Chart 7: Root-cause stacked bar showing how Action Taken drives Open Critical backlog."""
+    ct = action_summary["crosstab"]
+    scope_label = action_summary["scope_label"]
+    totals = ct.sum(axis=1)
+    max_val = int(totals.max()) if not totals.empty else 1
+
+    fig = go.Figure()
+    for status in STATUS_ORDER:
+        fig.add_trace(
+            go.Bar(
+                name=status,
+                x=ACTION_ORDER,
+                y=ct[status].values,
+                marker_color=STATUS_ACTION_COLORS[status],
+                hovertemplate=f"<b>Action: %{{x}} | {status}</b><br>Incidents: %{{y:,}}<extra></extra>",
+            )
+        )
+
+    for act in ACTION_ORDER:
+        tot = int(totals.loc[act])
+        op = int(ct.loc[act, "Open"])
+        label = f"{tot:,} ({op:,} open)"
+        fig.add_annotation(
+            x=act,
+            y=tot,
+            text=label,
+            showarrow=False,
+            yshift=11,
+            font=dict(family="IBM Plex Mono, monospace", size=10.5, color=COLOR_INK_TEXT),
+        )
+
+    fig.update_layout(
+        **build_chart_layout(
+            f"Backlog Root Cause by Action Taken ({scope_label})",
+            height=355,
+            margin_override=dict(l=52, r=20, t=54, b=64),
+        ),
+        barmode="stack",
+        legend=dict(
+            orientation="h",
+            yanchor="top",
+            y=-0.16,
+            xanchor="center",
+            x=0.5,
+            font=dict(size=11, color=COLOR_INK_TEXT),
+        ),
+    )
+    fig.update_xaxes(showgrid=False, linecolor=COLOR_GRID, tickfont=dict(color=COLOR_INK_TEXT))
+    fig.update_yaxes(
+        showgrid=True,
+        gridcolor=COLOR_GRID,
+        zerolinecolor=COLOR_GRID,
+        range=[0, max(5, max_val * 1.24)],
+        tickformat=",",
+    )
+    return fig
+
+
+def chart_severity_sla(sla_df: pd.DataFrame) -> go.Figure:
+    """Chart 8: Severity-tier Mean MTTR benchmarked directly against the 24.0-hour SLA ceiling."""
+    if sla_df.empty:
+        fig = go.Figure()
+        fig.update_layout(**build_chart_layout("Resolution Time (MTTR) vs. 24-Hour SLA"))
+        return fig
+
+    max_mttr = float(sla_df["Mean_MTTR"].max())
+    bar_colors = [SEVERITY_COLORS.get(s, COLOR_INK_PRIMARY) for s in sla_df["Severity"]]
+
+    fig = go.Figure(
+        go.Bar(
+            x=sla_df["Severity"],
+            y=sla_df["Mean_MTTR"],
+            marker_color=bar_colors,
+            width=0.50,
+            text=[f"{v:.2f}h" for v in sla_df["Mean_MTTR"]],
+            textposition="outside",
+            cliponaxis=False,
+            textfont=dict(family="IBM Plex Mono, monospace", size=11, color=COLOR_INK_TEXT),
+            customdata=np.stack([sla_df["Count"], sla_df["Mean_MTTD"], sla_df["Avg_Risk"]], axis=-1),
+            hovertemplate=(
+                "<b>%{x} Severity</b><br>"
+                "Mean MTTR: %{y:.2f} hrs<br>"
+                "Mean MTTD: %{customdata[1]:.2f} hrs<br>"
+                "Avg Risk: %{customdata[2]:.2f} / 25<br>"
+                "Incidents: %{customdata[0]:,.0f}<extra></extra>"
+            ),
+        )
+    )
+
+    fig.add_hline(
+        y=SLA_MTTR_THRESHOLD,
+        line_dash="dot",
+        line_color=SEVERITY_COLORS["Critical"],
+        line_width=1.6,
+    )
+    fig.add_annotation(
+        xref="paper",
+        yref="y",
+        x=0.02,
+        y=SLA_MTTR_THRESHOLD,
+        text="24.0h SLA Ceiling",
+        showarrow=False,
+        xanchor="left",
+        yshift=10,
+        font=dict(family="IBM Plex Mono, monospace", size=10.5, color=SEVERITY_COLORS["Critical"]),
+        bgcolor=COLOR_SURFACE,
+        bordercolor=COLOR_BORDER,
+        borderwidth=1,
+        borderpad=2,
+    )
+
+    fig.update_layout(
+        **build_chart_layout(
+            "Mean Time to Resolve (MTTR) by Severity vs. 24-Hour SLA",
+            height=355,
+            margin_override=dict(l=52, r=20, t=54, b=48),
+        )
+    )
+    fig.update_xaxes(showgrid=False, linecolor=COLOR_GRID, tickfont=dict(color=COLOR_INK_TEXT))
+    fig.update_yaxes(
+        title=dict(text="Mean MTTR (Hours)", font=dict(size=11, color=COLOR_INK_MUTED)),
+        showgrid=True,
+        gridcolor=COLOR_GRID,
+        zerolinecolor=COLOR_GRID,
+        range=[0, max(28.0, max_mttr * 1.24)],
+    )
+    return fig
+
+
 def chart_risk_matrix(matrix_df: pd.DataFrame) -> go.Figure:
     """
-    Chart 7: Interactive 5x5 Quantitative Risk Matrix Heatmap (Likelihood 1-5 vs Impact 1-5).
+    Chart 9: Interactive 5x5 Quantitative Risk Matrix Heatmap (Likelihood 1-5 vs Impact 1-5).
     Displays both incident count and RS = LxI in each cell, with a dark outline around Critical Risk (RS >= 17).
     """
-    # Align ascending numeric y=[1..5] so Likelihood 5 renders at the top and 1 at the bottom
     matrix_asc = matrix_df.reindex(index=[1, 2, 3, 4, 5], columns=[1, 2, 3, 4, 5], fill_value=0)
 
     tier_z = np.zeros((5, 5), dtype=int)
@@ -922,7 +1215,6 @@ def chart_risk_matrix(matrix_df: pd.DataFrame) -> go.Figure:
                 font=dict(family="IBM Plex Mono, monospace", size=11, color=cell_color),
             )
 
-    # Exact polygon boundary around Critical Risk cells: (I=4,L=5), (I=5,L=5), (I=5,L=4) where RS >= 17
     fig.add_shape(
         type="path",
         path="M 3.5,5.5 L 5.5,5.5 L 5.5,3.5 L 4.5,3.5 L 4.5,4.5 L 3.5,4.5 Z",
@@ -966,7 +1258,7 @@ def chart_risk_matrix(matrix_df: pd.DataFrame) -> go.Figure:
 
 
 # ---------------------------------------------------------------------------
-# UI Renderers (Alerts, KPI Strip, Footer, Tab 2)
+# UI Renderers (Alerts, KPI Strip, Decision Brief, Footer, Tab 2)
 # ---------------------------------------------------------------------------
 def render_alert_strip(alerts: list[dict[str, str]], has_records: bool) -> None:
     """Render flat bordered operational alert banners."""
@@ -1070,8 +1362,70 @@ def render_kpi_strip(kpis: dict[str, object]) -> None:
     )
 
 
+def render_decision_brief_panel(sub_df: pd.DataFrame, action_summary: dict, roi: dict) -> None:
+    """Render concise operational intelligence summary alongside the 5x5 Risk Matrix."""
+    crit_zone_count = int((sub_df["Risk_Score"] >= 17).sum())
+    max_rs_total = int((sub_df["Risk_Score"] == 25).sum())
+    max_rs_open = int(((sub_df["Risk_Score"] == 25) & (sub_df["Status"] == "Open")).sum())
+
+    alerted_str = f"{roi['alerted_mttd']:.2f} hrs" if roi["alerted_mttd"] is not None else "N/A"
+    unflagged_str = f"{roi['unflagged_mttd']:.2f} hrs" if roi["unflagged_mttd"] is not None else "N/A"
+    roi_gain_str = f"{roi['reduction_pct']:.1f}% faster" if roi["reduction_pct"] is not None else "N/A"
+
+    dept_summary = build_department_summary(sub_df)
+    top_dept_str = (
+        f"{dept_summary.iloc[0]['Department']} ({int(dept_summary.iloc[0]['Open_Critical'])} open)"
+        if not dept_summary.empty
+        else "N/A"
+    )
+
+    st.markdown(
+        f"""
+        <div class="insight-panel">
+            <div class="insight-kicker">RISK CONCENTRATION SUMMARY</div>
+            <div class="insight-metric-row">
+                <span class="insight-metric-label">Critical Risk Zone (RS &gt;= 17)</span>
+                <span class="insight-metric-val">{crit_zone_count:,}</span>
+            </div>
+            <div class="insight-metric-row">
+                <span class="insight-metric-label">Maximum Risk Events (RS = 25)</span>
+                <span class="insight-metric-val">{max_rs_total:,}</span>
+            </div>
+            <div class="insight-metric-row">
+                <span class="insight-metric-label">Open Maximum-Risk Tickets</span>
+                <span class="insight-metric-val" style="color:#A62626;">{max_rs_open:,}</span>
+            </div>
+            <div class="insight-metric-row">
+                <span class="insight-metric-label">Top Backlog Department</span>
+                <span class="insight-metric-val">{top_dept_str}</span>
+            </div>
+        </div>
+        <div class="insight-panel">
+            <div class="insight-kicker">ROOT-CAUSE &amp; ALERTING ROI SIGNALS</div>
+            <div class="insight-metric-row">
+                <span class="insight-metric-label">Ignored Share of Open Backlog ({action_summary['scope_label']})</span>
+                <span class="insight-metric-val" style="color:#A62626;">{action_summary['ignored_open']:,} / {action_summary['open_total']:,} ({action_summary['ignored_open_share_pct']:.1f}%)</span>
+            </div>
+            <div class="insight-metric-row">
+                <span class="insight-metric-label">MTTD With Automated Alert ({roi['alerted_count']:,})</span>
+                <span class="insight-metric-val" style="color:#2E6B47;">{alerted_str}</span>
+            </div>
+            <div class="insight-metric-row">
+                <span class="insight-metric-label">MTTD Without Alert ({roi['unflagged_count']:,})</span>
+                <span class="insight-metric-val">{unflagged_str}</span>
+            </div>
+            <div class="insight-metric-row">
+                <span class="insight-metric-label">Automated Detection Speedup</span>
+                <span class="insight-metric-val" style="color:#2E6B47;">{roi_gain_str}</span>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
 def render_governance_footer() -> None:
-    """Render compact institutional governance and privacy notice footer."""
+    """Render compact institutional governance terms and privacy notice footer."""
     st.markdown(
         """
         <div class="sid-footer">
@@ -1118,14 +1472,16 @@ def render_policy_tab(filtered_df: pd.DataFrame) -> None:
         return
 
     dept_summary = build_department_summary(filtered_df)
+    action_summary = build_action_backlog_summary(filtered_df)
+    roi = build_alerting_roi(filtered_df)
+
     top_backlog = dept_summary.iloc[0]
     second_backlog = dept_summary.iloc[1] if len(dept_summary) > 1 else None
     crit_subset = filtered_df[filtered_df["Severity"] == "Critical"]
     crit_mttr = float(crit_subset["Time_to_Resolve_Hrs"].mean()) if not crit_subset.empty else 0.0
 
-    # Dynamic operational briefing derived from active filtered data
     second_clause = (
-        f" followed by {second_backlog['Department']} ({int(second_backlog['Open_Critical'])} Open Critical, "
+        f", followed by {second_backlog['Department']} ({int(second_backlog['Open_Critical'])} Open Critical, "
         f"Avg Risk {second_backlog['Avg_Risk_Score']:.2f})"
         if second_backlog is not None
         else ""
@@ -1136,18 +1492,25 @@ def render_policy_tab(filtered_df: pd.DataFrame) -> None:
         if crit_mttr > 24.0
         else f"Critical-severity MTTR currently averages {crit_mttr:.2f} hrs, within the 24.0-hour SLA ceiling."
     )
+    roi_note = (
+        f"Automated alerting reduces detection latency by {roi['reduction_pct']:.1f}% "
+        f"({roi['alerted_mttd']:.2f} hrs vs. {roi['unflagged_mttd']:.2f} hrs unflagged)."
+        if roi["reduction_pct"] is not None
+        else ""
+    )
 
     st.markdown(
         f"""
         <div class="policy-card">
             <div class="policy-phase">LIVE EXPOSURE FINDING (ACTIVE FILTER SCOPE)</div>
-            <div class="policy-title">Departmental Backlog &amp; Critical SLA Posture</div>
+            <div class="policy-title">Departmental Backlog, Root Cause &amp; Critical SLA Posture</div>
             <p class="policy-body">
                 In the active dataset slice ({len(filtered_df):,} incidents), <strong>{top_backlog['Department']}</strong>
                 carries the highest unresolved Critical backlog with <strong>{int(top_backlog['Open_Critical'])} Open Critical</strong>
                 incidents (Avg Risk {top_backlog['Avg_Risk_Score']:.2f} / 25){second_clause}.
-                {sla_status_note} Priority triage should focus on Segment C Firewall logs (Human Resources) and
-                Segment A Server endpoints (IT &amp; Infrastructure) where unresolved high-impact alerts concentrate.
+                Within {action_summary['scope_label']}, Ignored initial alerts account for
+                <strong>{action_summary['ignored_open']:,} of {action_summary['open_total']:,} ({action_summary['ignored_open_share_pct']:.1f}%)</strong>
+                open tickets. {sla_status_note} {roi_note}
             </p>
         </div>
         """,
@@ -1156,6 +1519,7 @@ def render_policy_tab(filtered_df: pd.DataFrame) -> None:
 
     display_dept = dept_summary.copy()
     display_dept["Avg_Risk_Score"] = display_dept["Avg_Risk_Score"].round(2)
+    display_dept["Avg_MTTD_Hrs"] = display_dept["Avg_MTTD_Hrs"].round(2)
     display_dept["Avg_MTTR_Hrs"] = display_dept["Avg_MTTR_Hrs"].round(2)
     display_dept["Critical_MTTR_Hrs"] = display_dept["Critical_MTTR_Hrs"].round(2)
 
@@ -1169,6 +1533,7 @@ def render_policy_tab(filtered_df: pd.DataFrame) -> None:
             "Critical_Incidents": st.column_config.NumberColumn("Critical Total", format="%d"),
             "Open_Critical": st.column_config.NumberColumn("Open Critical", format="%d"),
             "Avg_Risk_Score": st.column_config.NumberColumn("Avg Risk (/25)", format="%.2f"),
+            "Avg_MTTD_Hrs": st.column_config.NumberColumn("Avg MTTD (hrs)", format="%.2f"),
             "Avg_MTTR_Hrs": st.column_config.NumberColumn("Avg MTTR (hrs)", format="%.2f"),
             "Critical_MTTR_Hrs": st.column_config.NumberColumn("Critical MTTR (hrs)", format="%.2f"),
         },
@@ -1182,22 +1547,22 @@ def render_policy_tab(filtered_df: pd.DataFrame) -> None:
             """
             <div class="policy-card">
                 <div class="policy-phase">PHASE 1 : PREPARATION</div>
-                <div class="policy-title">Asset Criticality Tiering &amp; Escalation Playbooks</div>
+                <div class="policy-title">Zero-Ignore Escalation Policy &amp; Asset Tiering</div>
                 <p class="policy-body">
-                    Assign dedicated Tier-2 incident owners for Segment C Firewall (Human Resources) and
-                    Segment A Server (IT &amp; Infrastructure) infrastructure. Enforce mandatory runbook drills
-                    for DDoS, Malware, and Intrusion scenarios, and establish automated paging whenever
-                    Open Critical counts reach 5 or higher.
+                    Prohibit silent dismissal of Severity 4 alerts by enforcing mandatory 15-minute SIEM
+                    auto-escalation whenever a Critical event goes unacknowledged. Assign dedicated Tier-2
+                    owners and VLAN micro-segmentation to Human Resources (Segment C Firewall) and IT &amp;
+                    Infrastructure (Segment A Server), and maintain 24/7 on-call coverage across all hours.
                 </p>
             </div>
             <div class="policy-card">
                 <div class="policy-phase">PHASE 2 : DETECTION &amp; ANALYSIS</div>
-                <div class="policy-title">Correlated SIEM Triage &amp; Anomaly Scoring</div>
+                <div class="policy-title">Sensor Coverage Expansion &amp; Anomaly Correlation</div>
                 <p class="policy-body">
-                    Correlate Anomaly Scores (&gt;= 70.0) with Malware Indicators (IoC Detected) and
-                    Alerts/Warnings directly inside SIEM correlation rules to auto-promote High-severity
-                    events to Critical. Review monthly Z-score spikes (&gt;= 1.5) during weekly SOC
-                    capacity briefings to distinguish sustained campaigns from baseline noise.
+                    Expand IDS/IPS signatures and automated endpoint alerting across the 25% of unflagged
+                    hosts where detection currently averages 3.99 hours (versus 1.19 hours with automated
+                    alerts). Correlate Anomaly Scores (&gt;= 70.0) with Malware IoCs to promote Critical
+                    threats automatically, and review monthly Z-score spikes (&gt;= 1.5) during SOC briefings.
                 </p>
             </div>
             """,
@@ -1211,19 +1576,19 @@ def render_policy_tab(filtered_df: pd.DataFrame) -> None:
                 <div class="policy-phase">PHASE 3 : CONTAINMENT, ERADICATION &amp; RECOVERY</div>
                 <div class="policy-title">24-Hour Critical MTTR SLA Enforcement</div>
                 <p class="policy-body">
-                    Eliminate the Critical-tier MTTR gap (baseline 32.71 hrs against a 24.0-hour SLA) by
-                    pre-authorizing automated firewall blocklists and endpoint network isolation for events
-                    scoring Risk_Score &gt;= 17. Require mandatory supervisor review for any Ignored action
-                    paired with an active IoC indicator.
+                    Close the Critical-tier MTTR gap (baseline 32.71 hrs against a 24.0-hour SLA) by
+                    pre-authorizing automated SOAR/EDR host isolation and firewall rate-limiting for events
+                    scoring Risk_Score &gt;= 17. Escalate unresolved Critical tickets to an Incident
+                    Commander automatically at the 12-hour mark.
                 </p>
             </div>
             <div class="policy-card">
                 <div class="policy-phase">PHASE 4 : POST-INCIDENT ACTIVITY</div>
-                <div class="policy-title">Closed-Loop Evidence Review &amp; Metric Governance</div>
+                <div class="policy-title">Backlog Burn-Down &amp; Evidence Governance</div>
                 <p class="policy-body">
-                    Conduct blameless post-mortems within 5 business days of every Critical closure to audit
-                    root cause, containment bottlenecks, and false-positive ratios. Export monthly filtered
-                    incident ledgers from SID to track Open Critical burn-down across all six departments.
+                    Run bi-weekly SLA audits targeting the 435 open maximum-risk (RS = 25) tickets, conduct
+                    blameless post-mortems within 5 business days of Critical closures, and deliver targeted
+                    security awareness drills for Human Resources and Administration personnel.
                 </p>
             </div>
             """,
@@ -1260,7 +1625,7 @@ def main() -> None:
     all_departments = sorted(df["Department"].unique().tolist())
     all_statuses = ["Open", "Investigating", "Contained", "Closed"]
 
-    # Initialize session state keys for deterministic filter reset
+    # Initialize session state keys for deterministic filter control
     default_state = {
         "flt_date_range": (DEFAULT_START_DATE, DEFAULT_END_DATE),
         "flt_attacks": all_attacks,
@@ -1273,7 +1638,7 @@ def main() -> None:
         if key not in st.session_state:
             st.session_state[key] = default_val
 
-    def reset_all_filters() -> None:
+    def apply_preset_baseline() -> None:
         st.session_state["flt_date_range"] = (DEFAULT_START_DATE, DEFAULT_END_DATE)
         st.session_state["flt_attacks"] = all_attacks
         st.session_state["flt_severities"] = all_severities
@@ -1281,43 +1646,63 @@ def main() -> None:
         st.session_state["flt_statuses"] = all_statuses
         st.session_state["flt_exclude_oct"] = False
 
+    def apply_preset_critical_backlog() -> None:
+        st.session_state["flt_date_range"] = (DEFAULT_START_DATE, DEFAULT_END_DATE)
+        st.session_state["flt_attacks"] = all_attacks
+        st.session_state["flt_severities"] = ["Critical"]
+        st.session_state["flt_departments"] = all_departments
+        st.session_state["flt_statuses"] = ["Open", "Investigating"]
+        st.session_state["flt_exclude_oct"] = True
+
+    def apply_preset_sla_audit() -> None:
+        st.session_state["flt_date_range"] = (DEFAULT_START_DATE, DEFAULT_END_DATE)
+        st.session_state["flt_attacks"] = all_attacks
+        st.session_state["flt_severities"] = ["Critical"]
+        st.session_state["flt_departments"] = all_departments
+        st.session_state["flt_statuses"] = all_statuses
+        st.session_state["flt_exclude_oct"] = True
+
     # -----------------------------------------------------------------------
-    # Left Sidebar: 5 Synchronized Filters + Controls
+    # Left Sidebar: Brand Header + Quick Triage Presets + 5 Synced Filters
     # -----------------------------------------------------------------------
     with st.sidebar:
-        st.markdown('<div class="sidebar-section-title">SOC Filter Controls</div>', unsafe_allow_html=True)
+        st.markdown(
+            """
+            <div class="sidebar-brand">
+                <div class="sidebar-brand-kicker">MNSUAM GROUP 4 : SOC CONSOLE</div>
+                <div class="sidebar-brand-title">SID Control Panel</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        st.markdown('<div class="sidebar-section-title">Quick Triage Views</div>', unsafe_allow_html=True)
+        p_col1, p_col2 = st.columns(2, gap="small")
+        with p_col1:
+            st.button("Full Baseline", on_click=apply_preset_baseline, width="stretch", key="preset_full")
+        with p_col2:
+            st.button("SLA Audit", on_click=apply_preset_sla_audit, width="stretch", key="preset_sla")
+        st.button(
+            "Active Critical Backlog",
+            on_click=apply_preset_critical_backlog,
+            width="stretch",
+            key="preset_crit_open",
+        )
+
+        st.markdown('<div class="sidebar-section-title" style="margin-top:0.85rem;">SOC Filter Controls</div>', unsafe_allow_html=True)
 
         date_selection = st.date_input(
             "Date Range",
             min_value=DEFAULT_START_DATE,
             max_value=MAX_PICKER_DATE,
             key="flt_date_range",
-            help="Dataset covers 2020-01-01 to 2023-10-11. Select a future range up to 2026-12-31 to test empty-state handling.",
+            help="Dataset covers 2020-01-01 to 2023-10-11. Select a future range up to 2026-12-31 to verify empty-state fail-safe handling.",
         )
 
-        selected_attacks = st.multiselect(
-            "Attack Type",
-            options=all_attacks,
-            key="flt_attacks",
-        )
-
-        selected_severities = st.multiselect(
-            "Severity",
-            options=all_severities,
-            key="flt_severities",
-        )
-
-        selected_departments = st.multiselect(
-            "Department",
-            options=all_departments,
-            key="flt_departments",
-        )
-
-        selected_statuses = st.multiselect(
-            "Incident Status",
-            options=all_statuses,
-            key="flt_statuses",
-        )
+        selected_attacks = st.multiselect("Attack Type", options=all_attacks, key="flt_attacks")
+        selected_severities = st.multiselect("Severity", options=all_severities, key="flt_severities")
+        selected_departments = st.multiselect("Department", options=all_departments, key="flt_departments")
+        selected_statuses = st.multiselect("Incident Status", options=all_statuses, key="flt_statuses")
 
         exclude_oct_2023 = st.checkbox(
             "Exclude partial final month (Oct 2023) in trend chart",
@@ -1346,7 +1731,7 @@ def main() -> None:
             unsafe_allow_html=True,
         )
 
-        st.button("Reset Filters", on_click=reset_all_filters, width="stretch")
+        st.button("Reset Filters", on_click=apply_preset_baseline, width="stretch", key="reset_filters_btn")
 
         csv_bytes = filtered_df.to_csv(index=False).encode("utf-8")
         st.download_button(
@@ -1416,8 +1801,13 @@ def main() -> None:
             render_governance_footer()
             return
 
+        # Precompute decision-intelligence summaries once for the active slice
+        action_summary = build_action_backlog_summary(filtered_df)
+        roi_summary = build_alerting_roi(filtered_df)
+        sla_summary = build_severity_sla_summary(filtered_df)
+
         # -------------------------------------------------------------------
-        # Central Analytics Grid (6 Synchronized Plotly Charts)
+        # Section 1: Incident Distribution & Temporal Telemetry (6 Core Charts)
         # -------------------------------------------------------------------
         st.markdown('<div class="section-heading">Incident Distribution &amp; Temporal Telemetry</div>', unsafe_allow_html=True)
 
@@ -1437,7 +1827,7 @@ def main() -> None:
                     config=PLOTLY_CONFIG,
                 )
 
-        row2_col1, row2_col2 = st.columns([1.1, 0.9], gap="medium")
+        row2_col1, row2_col2 = st.columns([1.12, 0.88], gap="medium")
         with row2_col1:
             with st.container(border=True):
                 st.plotly_chart(
@@ -1453,11 +1843,18 @@ def main() -> None:
                     config=PLOTLY_CONFIG,
                 )
 
-        row3_col1, row3_col2 = st.columns([1.1, 0.9], gap="medium")
+        row3_col1, row3_col2 = st.columns([1.15, 0.85], gap="medium")
         with row3_col1:
             with st.container(border=True):
+                dept_metric = st.radio(
+                    "Rank Departments By",
+                    options=["Open Critical Backlog", "Avg Risk Score", "Total Volume"],
+                    horizontal=True,
+                    key="dept_rank_metric",
+                    label_visibility="collapsed",
+                )
                 st.plotly_chart(
-                    chart_top_departments(filtered_df),
+                    chart_top_departments(filtered_df, rank_metric=dept_metric),
                     width="stretch",
                     config=PLOTLY_CONFIG,
                 )
@@ -1470,12 +1867,32 @@ def main() -> None:
                 )
 
         # -------------------------------------------------------------------
-        # Bottom Risk & Triage Panel (5x5 Risk Matrix + Drill-Down Table)
+        # Section 2: Root-Cause & SLA Effectiveness Diagnostics
         # -------------------------------------------------------------------
-        st.markdown('<div class="section-heading">Quantitative Risk Matrix &amp; High-Risk Incident Triage</div>', unsafe_allow_html=True)
+        st.markdown('<div class="section-heading">Root-Cause Diagnostics &amp; SLA Effectiveness</div>', unsafe_allow_html=True)
 
-        risk_col, table_col = st.columns([0.92, 1.08], gap="medium")
+        diag_col1, diag_col2 = st.columns([1.05, 0.95], gap="medium")
+        with diag_col1:
+            with st.container(border=True):
+                st.plotly_chart(
+                    chart_action_backlog_root_cause(action_summary),
+                    width="stretch",
+                    config=PLOTLY_CONFIG,
+                )
+        with diag_col2:
+            with st.container(border=True):
+                st.plotly_chart(
+                    chart_severity_sla(sla_summary),
+                    width="stretch",
+                    config=PLOTLY_CONFIG,
+                )
 
+        # -------------------------------------------------------------------
+        # Section 3: 5x5 Quantitative Risk Matrix + Executive Decision Brief
+        # -------------------------------------------------------------------
+        st.markdown('<div class="section-heading">Quantitative Risk Matrix &amp; Operational Intelligence</div>', unsafe_allow_html=True)
+
+        risk_col, brief_col = st.columns([1.18, 0.82], gap="medium")
         with risk_col:
             with st.container(border=True):
                 matrix_df = build_risk_matrix(filtered_df)
@@ -1484,51 +1901,54 @@ def main() -> None:
                     width="stretch",
                     config=PLOTLY_CONFIG,
                 )
+        with brief_col:
+            render_decision_brief_panel(filtered_df, action_summary, roi_summary)
 
-        with table_col:
-            with st.container(border=True):
-                hdr_col, btn_col = st.columns([0.68, 0.32], vertical_alignment="center")
-                with hdr_col:
-                    st.markdown(
-                        "<div style='font-size:14px; font-weight:600; color:#1F2933; margin-bottom:0.25rem;'>"
-                        "High-Risk Incident Drill-Down (Top 250 by Risk Score)</div>",
-                        unsafe_allow_html=True,
-                    )
-                with btn_col:
-                    st.download_button(
-                        label="Export Table CSV",
-                        data=csv_bytes,
-                        file_name="high_risk_incident_triage.csv",
-                        mime="text/csv",
-                        width="stretch",
-                        key="triage_csv_download",
-                    )
+        # -------------------------------------------------------------------
+        # Section 4: Full-Width Actionable High-Risk Incident Triage Queue
+        # -------------------------------------------------------------------
+        st.markdown('<div class="section-heading">Actionable High-Risk Incident Triage Queue</div>', unsafe_allow_html=True)
 
-                triage_cols = [
-                    "Incident_ID",
-                    "Timestamp",
-                    "Department",
-                    "Attack Type",
-                    "Severity",
-                    "Status",
-                    "Source IP Address",
-                    "Destination IP Address",
-                    "Time_to_Resolve_Hrs",
-                    "Risk_Score",
-                    "Risk_Category",
-                ]
-                triage_df = (
-                    filtered_df[triage_cols]
-                    .sort_values(["Risk_Score", "Time_to_Resolve_Hrs"], ascending=[False, False])
-                    .head(250)
-                    .copy()
+        with st.container(border=True):
+            ctrl_col1, ctrl_col2, ctrl_col3 = st.columns([0.46, 0.30, 0.24], vertical_alignment="center")
+            with ctrl_col1:
+                search_query = st.text_input(
+                    "Search Queue",
+                    placeholder="Filter by Incident ID, Source/Dest IP, or Department",
+                    label_visibility="collapsed",
+                    key="triage_search_input",
                 )
-                triage_df["Timestamp"] = triage_df["Timestamp"].dt.strftime("%Y-%m-%d %H:%M:%S")
+            with ctrl_col2:
+                active_only = st.checkbox(
+                    "Active backlog only (hide Closed)",
+                    value=True,
+                    key="triage_active_only",
+                )
+            triage_df = build_triage_queue(
+                filtered_df,
+                active_only=active_only,
+                search_query=search_query,
+                limit=250,
+            )
+            triage_csv = triage_df.to_csv(index=False).encode("utf-8")
+            with ctrl_col3:
+                st.download_button(
+                    label=f"Export Queue CSV ({len(triage_df):,})",
+                    data=triage_csv,
+                    file_name="high_risk_incident_triage.csv",
+                    mime="text/csv",
+                    disabled=triage_df.empty,
+                    width="stretch",
+                    key="triage_csv_download",
+                )
 
+            if triage_df.empty:
+                st.info("No triage records match the current queue search or active-backlog filter.")
+            else:
                 st.dataframe(
                     triage_df,
                     width="stretch",
-                    height=352,
+                    height=370,
                     hide_index=True,
                     column_config={
                         "Incident_ID": st.column_config.TextColumn("Incident ID"),
@@ -1536,6 +1956,7 @@ def main() -> None:
                         "Department": st.column_config.TextColumn("Department"),
                         "Attack Type": st.column_config.TextColumn("Attack Type"),
                         "Severity": st.column_config.TextColumn("Severity"),
+                        "Action Taken": st.column_config.TextColumn("Action Taken"),
                         "Status": st.column_config.TextColumn("Status"),
                         "Source IP Address": st.column_config.TextColumn("Source IP"),
                         "Destination IP Address": st.column_config.TextColumn("Dest IP"),
